@@ -94,6 +94,7 @@ TRAINING_MANAGED = set(
 def database():
     return sqlite3.connect(DB_FILE)
 
+
 def setup_database():
     with database() as db:
         db.execute("""
@@ -113,6 +114,7 @@ def setup_database():
             created_at TEXT NOT NULL
         )
         """)
+
 
 def save_action(
     guild_id,
@@ -152,6 +154,7 @@ def save_action(
 
         return cursor.lastrowid
 
+
 def get_action(action_id):
     with database() as db:
         db.row_factory = sqlite3.Row
@@ -160,12 +163,14 @@ def get_action(action_id):
             (action_id,)
         ).fetchone()
 
+
 def get_pending_actions():
     with database() as db:
         db.row_factory = sqlite3.Row
         return db.execute(
             "SELECT id FROM actions WHERE revoked = 0"
         ).fetchall()
+
 
 def mark_revoked(action_id, issuer_id, reason):
     with database() as db:
@@ -179,12 +184,14 @@ def mark_revoked(action_id, issuer_id, reason):
 
         return cursor.rowcount == 1
 
+
 # ==================================================
 # BOT SETUP
 # ==================================================
 
 intents = discord.Intents.default()
 intents.members = True
+
 
 class RRPBot(commands.Bot):
 
@@ -197,6 +204,7 @@ class RRPBot(commands.Bot):
         synced = await self.tree.sync()
         print(f"Synced {len(synced)} commands.")
 
+
 bot = RRPBot(
     command_prefix="!",
     intents=intents
@@ -206,7 +214,7 @@ bot = RRPBot(
 # CHANNEL SENDER
 # ==================================================
 
-async def send_channel(channel_id, embed, view=None):
+async def get_text_channel(channel_id):
 
     channel = bot.get_channel(channel_id)
 
@@ -215,18 +223,43 @@ async def send_channel(channel_id, embed, view=None):
             channel = await bot.fetch_channel(channel_id)
         except discord.HTTPException as error:
             print(f"Channel fetch failed ({channel_id}): {error}")
-            return
+            return None
+
+    if not hasattr(channel, "send"):
+        print(f"Channel {channel_id} cannot receive messages.")
+        return None
+
+    return channel
+
+
+async def send_channel(channel_id, embed, view=None):
+
+    channel = await get_text_channel(channel_id)
+
+    if channel is None:
+        return None
 
     try:
-        await channel.send(embed=embed, view=view)
+        return await channel.send(
+            embed=embed,
+            view=view
+        )
     except discord.HTTPException as error:
         print(f"Channel message failed ({channel_id}): {error}")
+        return None
+
 
 # ==================================================
-# ANNOUNCEMENT + LOG ROUTING
+# ANNOUNCEMENT + LOG + INFRACTION THREAD
 # ==================================================
 
-async def send_announcement_and_log(action, embed, view=None):
+async def send_announcement_and_log(
+    action,
+    embed,
+    view=None,
+    member=None,
+    action_id=None
+):
 
     if action == "promotion":
 
@@ -256,8 +289,56 @@ async def send_announcement_and_log(action, embed, view=None):
             embed
         )
 
+    elif action == "warning":
+
+        # Send warning announcement
+        channel = await get_text_channel(
+            INFRACTION_REMOVAL_CHANNEL
+        )
+
+        if channel is not None:
+
+            try:
+                message = await channel.send(
+                    embed=embed,
+                    view=view
+                )
+
+                # Automatically create thread under warning
+                if member is not None and action_id is not None:
+
+                    thread_name = (
+                        f"⚠️・{member.name}・Action-{action_id}"
+                    )
+
+                    try:
+                        await message.create_thread(
+                            name=thread_name[:100],
+                            auto_archive_duration=1440,
+                            reason="Automatic RRP infraction discussion thread"
+                        )
+
+                        print(
+                            f"Created infraction thread for action {action_id}"
+                        )
+
+                    except discord.HTTPException as error:
+                        print(
+                            f"Infraction thread creation failed: {error}"
+                        )
+
+            except discord.HTTPException as error:
+                print(f"Warning announcement failed: {error}")
+
+        # Warning log
+        await send_channel(
+            ALL_LOG_CHANNEL,
+            embed
+        )
+
     else:
 
+        # Removal announcement
         await send_channel(
             INFRACTION_REMOVAL_CHANNEL,
             embed,
@@ -269,6 +350,7 @@ async def send_announcement_and_log(action, embed, view=None):
             embed
         )
 
+
 # ==================================================
 # PERMISSION SYSTEM
 # ==================================================
@@ -276,11 +358,13 @@ async def send_announcement_and_log(action, embed, view=None):
 def is_admin(interaction):
     return interaction.user.guild_permissions.administrator
 
+
 def has_role(interaction, role_ids):
     return any(
         role.id in role_ids
         for role in interaction.user.roles
     )
+
 
 def can_use(interaction, department, action):
 
@@ -315,6 +399,7 @@ def can_use(interaction, department, action):
 
     return False
 
+
 def can_revoke(interaction, row):
 
     if is_admin(interaction):
@@ -347,6 +432,7 @@ def can_revoke(interaction, row):
         })
 
     return False
+
 
 # ==================================================
 # ROLE MANAGEMENT
@@ -446,6 +532,7 @@ def calculate_roles(member, department, action):
         and role.id != member.guild.id
     ]
 
+
 # ==================================================
 # EMBEDS AND DMS
 # ==================================================
@@ -488,6 +575,7 @@ def create_embed(title, member, issuer, reason, department, action_id):
 
     return embed
 
+
 async def send_dm(member, embed):
 
     try:
@@ -496,6 +584,7 @@ async def send_dm(member, embed):
         print(f"DM closed for member {member.id}")
     except discord.HTTPException as error:
         print(f"DM failed: {error}")
+
 
 # ==================================================
 # REVOCATION SYSTEM
@@ -535,7 +624,7 @@ class RevokeModal(discord.ui.Modal):
             )
             return
 
-        if interaction.guild.id != row["guild_id"]:
+        if interaction.guild is None or interaction.guild.id != row["guild_id"]:
             await interaction.response.send_message(
                 "This action belongs to another server.",
                 ephemeral=True
@@ -580,12 +669,14 @@ class RevokeModal(discord.ui.Modal):
                 roles=restored_roles,
                 reason=f"Action {self.action_id} revoked."
             )
+
         except discord.Forbidden:
             await interaction.response.send_message(
                 "I cannot restore the roles. Check my Manage Roles permission.",
                 ephemeral=True
             )
             return
+
         except discord.HTTPException as error:
             await interaction.response.send_message(
                 f"Role restoration failed: {error}",
@@ -650,6 +741,7 @@ class RevokeModal(discord.ui.Modal):
 
         await send_dm(member, embed)
 
+
 class RevokeButton(discord.ui.Button):
 
     def __init__(self, action_id):
@@ -682,11 +774,13 @@ class RevokeButton(discord.ui.Button):
             RevokeModal(self.action_id)
         )
 
+
 class RevokeView(discord.ui.View):
 
     def __init__(self, action_id):
         super().__init__(timeout=None)
         self.add_item(RevokeButton(action_id))
+
 
 # ==================================================
 # MAIN ACTION HANDLER
@@ -758,7 +852,6 @@ async def process_action(
         )
         return
 
-    # Use the calculated roles rather than the potentially stale member cache.
     after_roles = [
         role.id for role in new_roles
         if role.id in managed
@@ -786,10 +879,13 @@ async def process_action(
 
     view = RevokeView(action_id)
 
+    # Warning actions automatically create an infraction thread.
     await send_announcement_and_log(
         action,
         embed,
-        view
+        view,
+        member=member,
+        action_id=action_id
     )
 
     await send_dm(member, embed)
@@ -799,6 +895,7 @@ async def process_action(
         f"Action ID: `{action_id}`.",
         ephemeral=True
     )
+
 
 # ==================================================
 # SUPPORT COMMANDS
@@ -814,6 +911,7 @@ async def support_promotion(interaction, member: discord.Member, reason: str):
         interaction, member, reason, "support", "promotion"
     )
 
+
 @bot.tree.command(
     name="support-warning",
     description="Issue a Support warning."
@@ -823,6 +921,7 @@ async def support_warning(interaction, member: discord.Member, reason: str):
     await process_action(
         interaction, member, reason, "support", "warning"
     )
+
 
 @bot.tree.command(
     name="support-demote",
@@ -834,6 +933,7 @@ async def support_demote(interaction, member: discord.Member, reason: str):
         interaction, member, reason, "support", "demotion"
     )
 
+
 @bot.tree.command(
     name="support-removal",
     description="Remove a Support member."
@@ -843,6 +943,7 @@ async def support_removal(interaction, member: discord.Member, reason: str):
     await process_action(
         interaction, member, reason, "support", "removal"
     )
+
 
 # ==================================================
 # TRAINING COMMANDS
@@ -858,6 +959,7 @@ async def trainer_promotion(interaction, member: discord.Member, reason: str):
         interaction, member, reason, "training", "promotion"
     )
 
+
 @bot.tree.command(
     name="trainer-warning",
     description="Issue a Training warning."
@@ -867,6 +969,7 @@ async def trainer_warning(interaction, member: discord.Member, reason: str):
     await process_action(
         interaction, member, reason, "training", "warning"
     )
+
 
 @bot.tree.command(
     name="trainer-demotion",
@@ -878,6 +981,7 @@ async def trainer_demotion(interaction, member: discord.Member, reason: str):
         interaction, member, reason, "training", "demotion"
     )
 
+
 @bot.tree.command(
     name="trainer-removal",
     description="Remove a Training member."
@@ -888,6 +992,7 @@ async def trainer_removal(interaction, member: discord.Member, reason: str):
         interaction, member, reason, "training", "removal"
     )
 
+
 # ==================================================
 # EVENTS
 # ==================================================
@@ -896,6 +1001,7 @@ async def trainer_removal(interaction, member: discord.Member, reason: str):
 async def on_ready():
     print(f"Logged in as {bot.user}")
     print("RRP Management Bot is online.")
+
 
 # ==================================================
 # START BOT
