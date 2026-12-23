@@ -18,17 +18,13 @@ DB_FILE = "rrp_management.sqlite3"
 # CHANNEL CONFIGURATION
 # ==================================================
 
-SUPPORT_PROMOTION_CHANNEL = 1563964879755411459
-SUPPORT_ACTION_CHANNEL = 1563964879755411460
-SUPPORT_LOG_CHANNEL = 1564237812209819768
+PROMOTION_CHANNEL = 1563964879755411459
+PROMOTION_LOG_CHANNEL = 1564237812209819768
 
-TRAINING_PROMOTION_CHANNEL = 1563964879755411459
-TRAINING_ACTION_CHANNEL = 1563964879755411460
-TRAINING_DEMOTION_CHANNEL = 1574024732561375343
+DEMOTION_CHANNEL = 1574024732561375343
+INFRACTION_REMOVAL_CHANNEL = 1563964879755411460
 
-TRAINING_PROMOTION_LOG_CHANNEL = 1564237812209819768
-TRAINING_ACTION_LOG_CHANNEL = 1564239531543236608
-TRAINING_DEMOTION_LOG_CHANNEL = 1564239531543236608
+ALL_LOG_CHANNEL = 1564239531543236608
 
 # ==================================================
 # PERMISSIONS
@@ -173,13 +169,15 @@ def get_pending_actions():
 
 def mark_revoked(action_id, issuer_id, reason):
     with database() as db:
-        db.execute("""
+        cursor = db.execute("""
         UPDATE actions
         SET revoked = 1,
             revoked_by = ?,
             revoke_reason = ?
         WHERE id = ? AND revoked = 0
         """, (issuer_id, reason, action_id))
+
+        return cursor.rowcount == 1
 
 # ==================================================
 # BOT SETUP
@@ -203,6 +201,73 @@ bot = RRPBot(
     command_prefix="!",
     intents=intents
 )
+
+# ==================================================
+# CHANNEL SENDER
+# ==================================================
+
+async def send_channel(channel_id, embed, view=None):
+
+    channel = bot.get_channel(channel_id)
+
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except discord.HTTPException as error:
+            print(f"Channel fetch failed ({channel_id}): {error}")
+            return
+
+    try:
+        await channel.send(embed=embed, view=view)
+    except discord.HTTPException as error:
+        print(f"Channel message failed ({channel_id}): {error}")
+
+# ==================================================
+# ANNOUNCEMENT + LOG ROUTING
+# ==================================================
+
+async def send_announcement_and_log(action, embed, view=None):
+
+    if action == "promotion":
+
+        # Promotion announcement
+        await send_channel(
+            PROMOTION_CHANNEL,
+            embed,
+            view
+        )
+
+        # Separate promotion log
+        await send_channel(
+            PROMOTION_LOG_CHANNEL,
+            embed
+        )
+
+    elif action == "demotion":
+
+        await send_channel(
+            DEMOTION_CHANNEL,
+            embed,
+            view
+        )
+
+        await send_channel(
+            ALL_LOG_CHANNEL,
+            embed
+        )
+
+    else:
+
+        await send_channel(
+            INFRACTION_REMOVAL_CHANNEL,
+            embed,
+            view
+        )
+
+        await send_channel(
+            ALL_LOG_CHANNEL,
+            embed
+        )
 
 # ==================================================
 # PERMISSION SYSTEM
@@ -314,12 +379,7 @@ def calculate_roles(member, department, action):
 
         if rank_index is None:
             updated.add(ranks[-1])
-
-            if department == "training":
-                updated.add(extra)
-
-            if department == "support":
-                updated.add(extra)
+            updated.add(extra)
 
         elif rank_index > 0:
             updated.discard(ranks[rank_index])
@@ -363,6 +423,7 @@ def calculate_roles(member, department, action):
 
         else:
             # THIRD WARNING: DEMOTION
+
             updated.discard(warning1)
             updated.discard(warning2)
 
@@ -386,7 +447,7 @@ def calculate_roles(member, department, action):
     ]
 
 # ==================================================
-# EMBEDS AND MESSAGES
+# EMBEDS AND DMS
 # ==================================================
 
 def create_embed(title, member, issuer, reason, department, action_id):
@@ -427,27 +488,14 @@ def create_embed(title, member, issuer, reason, department, action_id):
 
     return embed
 
-async def send_channel(channel_id, embed, view=None):
-
-    channel = bot.get_channel(channel_id)
-
-    if channel is None:
-        try:
-            channel = await bot.fetch_channel(channel_id)
-        except discord.HTTPException:
-            return
-
-    try:
-        await channel.send(embed=embed, view=view)
-    except discord.HTTPException as error:
-        print(f"Channel message failed: {error}")
-
 async def send_dm(member, embed):
 
     try:
         await member.send(embed=embed)
     except discord.Forbidden:
         print(f"DM closed for member {member.id}")
+    except discord.HTTPException as error:
+        print(f"DM failed: {error}")
 
 # ==================================================
 # REVOCATION SYSTEM
@@ -483,6 +531,13 @@ class RevokeModal(discord.ui.Modal):
         if not can_revoke(interaction, row):
             await interaction.response.send_message(
                 "You do not have permission.",
+                ephemeral=True
+            )
+            return
+
+        if interaction.guild.id != row["guild_id"]:
+            await interaction.response.send_message(
+                "This action belongs to another server.",
                 ephemeral=True
             )
             return
@@ -531,12 +586,23 @@ class RevokeModal(discord.ui.Modal):
                 ephemeral=True
             )
             return
+        except discord.HTTPException as error:
+            await interaction.response.send_message(
+                f"Role restoration failed: {error}",
+                ephemeral=True
+            )
+            return
 
-        mark_revoked(
+        if not mark_revoked(
             self.action_id,
             interaction.user.id,
             str(self.reason)
-        )
+        ):
+            await interaction.response.send_message(
+                "This action was already revoked.",
+                ephemeral=True
+            )
+            return
 
         await interaction.response.send_message(
             f"Action #{self.action_id} successfully revoked.",
@@ -573,15 +639,15 @@ class RevokeModal(discord.ui.Modal):
             inline=False
         )
 
-        if row["department"] == "support":
-            announcement = SUPPORT_ACTION_CHANNEL
-            log = SUPPORT_LOG_CHANNEL
-        else:
-            announcement = TRAINING_ACTION_CHANNEL
-            log = TRAINING_ACTION_LOG_CHANNEL
+        embed.set_footer(
+            text=f"Action ID: {self.action_id}"
+        )
 
-        await send_channel(announcement, embed)
-        await send_channel(log, embed)
+        await send_announcement_and_log(
+            row["action"],
+            embed
+        )
+
         await send_dm(member, embed)
 
 class RevokeButton(discord.ui.Button):
@@ -648,6 +714,13 @@ async def process_action(
         )
         return
 
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "This command can only be used in a server.",
+            ephemeral=True
+        )
+        return
+
     managed = (
         SUPPORT_MANAGED
         if department == "support"
@@ -678,8 +751,16 @@ async def process_action(
         )
         return
 
+    except discord.HTTPException as error:
+        await interaction.response.send_message(
+            f"Role update failed: {error}",
+            ephemeral=True
+        )
+        return
+
+    # Use the calculated roles rather than the potentially stale member cache.
     after_roles = [
-        role.id for role in member.roles
+        role.id for role in new_roles
         if role.id in managed
     ]
 
@@ -705,32 +786,11 @@ async def process_action(
 
     view = RevokeView(action_id)
 
-    if department == "support":
-
-        announcement = (
-            SUPPORT_PROMOTION_CHANNEL
-            if action == "promotion"
-            else SUPPORT_ACTION_CHANNEL
-        )
-
-        log = SUPPORT_LOG_CHANNEL
-
-    else:
-
-        if action == "promotion":
-            announcement = TRAINING_PROMOTION_CHANNEL
-            log = TRAINING_PROMOTION_LOG_CHANNEL
-
-        elif action == "demotion":
-            announcement = TRAINING_DEMOTION_CHANNEL
-            log = TRAINING_DEMOTION_LOG_CHANNEL
-
-        else:
-            announcement = TRAINING_ACTION_CHANNEL
-            log = TRAINING_ACTION_LOG_CHANNEL
-
-    await send_channel(announcement, embed, view)
-    await send_channel(log, embed)
+    await send_announcement_and_log(
+        action,
+        embed,
+        view
+    )
 
     await send_dm(member, embed)
 
