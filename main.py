@@ -1,181 +1,418 @@
 
 import os
+import json
+import sqlite3
 import discord
 from discord import app_commands
 from discord.ext import commands
 from datetime import datetime, timezone
 
-# ==========================================
-# RRP SUPPORT MANAGEMENT BOT
-# ==========================================
+# ==================================================
+# RRP SUPPORT + TRAINING MANAGEMENT BOT
+# ==================================================
 
 TOKEN = os.getenv("DISCORD_TOKEN")
+DB_FILE = "rrp_management.sqlite3"
 
-# ==========================================
-# CHANNELS
-# ==========================================
+# ==================================================
+# CHANNEL CONFIGURATION
+# ==================================================
 
-PROMOTION_CHANNEL = 1563964879755411459
-ANNOUNCEMENT_CHANNEL = 1563964879755411460
-LOG_CHANNEL = 1564237812209819768
+SUPPORT_PROMOTION_CHANNEL = 1563964879755411459
+SUPPORT_ACTION_CHANNEL = 1563964879755411460
+SUPPORT_LOG_CHANNEL = 1564237812209819768
 
-# ==========================================
+TRAINING_PROMOTION_CHANNEL = 1563964879755411459
+TRAINING_ACTION_CHANNEL = 1563964879755411460
+TRAINING_DEMOTION_CHANNEL = 1574024732561375343
+
+TRAINING_PROMOTION_LOG_CHANNEL = 1564237812209819768
+TRAINING_ACTION_LOG_CHANNEL = 1564239531543236608
+TRAINING_DEMOTION_LOG_CHANNEL = 1564239531543236608
+
+# ==================================================
 # PERMISSIONS
-# ==========================================
+# ==================================================
+
+INFRACTION_PERMISSION = 1563964877394022415
 
 SUPPORT_SUPERVISOR = 1574017512289468476
+SUPPORT_HEAD = 1574017571144073216
 
-# ==========================================
-# SUPPORT RANKS (HIGHEST TO LOWEST)
-# ==========================================
+TRAINING_SUPERVISOR = 1564262932945051699
+HEAD_INSTRUCTOR = 1564263474199003156
+
+# ==================================================
+# SUPPORT ROLES
+# ==================================================
 
 SUPPORT_RANKS = [
-    1574017512289468476,  # Support Supervisor
-    1574017571144073216,  # Support Head
-    1574017707274150040,  # Senior Support
-    1574017763351986196   # Junior Support
+    1574017512289468476,
+    1574017571144073216,
+    1574017707274150040,
+    1574017763351986196
 ]
 
-JUNIOR_EXTRA_ROLE = 1574002457774661713
+SUPPORT_EXTRA_ROLE = 1574002457774661713
 
-# ==========================================
-# WARNING ROLES
-# ==========================================
+SUPPORT_WARNING_1 = 1574028134024740864
+SUPPORT_WARNING_2 = 1574028090978598992
 
-WARNING_1 = 1574028134024740864
-WARNING_2 = 1574028090978598992
+# ==================================================
+# TRAINING ROLES
+# ==================================================
 
-# ==========================================
+TRAINING_RANKS = [
+    1564262932945051699,
+    1564263474199003156,
+    1564520276308402256,
+    1564523685207871551,
+    1564524045339201607
+]
+
+TRAINING_TEAM_ROLE = 1564262737331232788
+
+TRAINING_WARNING_1 = 1585271860596318219
+TRAINING_WARNING_2 = 1585271770104078388
+
+SUPPORT_MANAGED = set(
+    SUPPORT_RANKS + [
+        SUPPORT_EXTRA_ROLE,
+        SUPPORT_WARNING_1,
+        SUPPORT_WARNING_2
+    ]
+)
+
+TRAINING_MANAGED = set(
+    TRAINING_RANKS + [
+        TRAINING_TEAM_ROLE,
+        TRAINING_WARNING_1,
+        TRAINING_WARNING_2
+    ]
+)
+
+# ==================================================
+# DATABASE
+# ==================================================
+
+def database():
+    return sqlite3.connect(DB_FILE)
+
+def setup_database():
+    with database() as db:
+        db.execute("""
+        CREATE TABLE IF NOT EXISTS actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            member_id INTEGER NOT NULL,
+            department TEXT NOT NULL,
+            action TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            issuer_id INTEGER NOT NULL,
+            before_roles TEXT NOT NULL,
+            after_roles TEXT NOT NULL,
+            revoked INTEGER DEFAULT 0,
+            revoked_by INTEGER,
+            revoke_reason TEXT,
+            created_at TEXT NOT NULL
+        )
+        """)
+
+def save_action(
+    guild_id,
+    member_id,
+    department,
+    action,
+    reason,
+    issuer_id,
+    before_roles,
+    after_roles
+):
+    with database() as db:
+        cursor = db.execute("""
+        INSERT INTO actions (
+            guild_id,
+            member_id,
+            department,
+            action,
+            reason,
+            issuer_id,
+            before_roles,
+            after_roles,
+            created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            guild_id,
+            member_id,
+            department,
+            action,
+            reason,
+            issuer_id,
+            json.dumps(before_roles),
+            json.dumps(after_roles),
+            datetime.now(timezone.utc).isoformat()
+        ))
+
+        return cursor.lastrowid
+
+def get_action(action_id):
+    with database() as db:
+        db.row_factory = sqlite3.Row
+        return db.execute(
+            "SELECT * FROM actions WHERE id = ?",
+            (action_id,)
+        ).fetchone()
+
+def get_pending_actions():
+    with database() as db:
+        db.row_factory = sqlite3.Row
+        return db.execute(
+            "SELECT id FROM actions WHERE revoked = 0"
+        ).fetchall()
+
+def mark_revoked(action_id, issuer_id, reason):
+    with database() as db:
+        db.execute("""
+        UPDATE actions
+        SET revoked = 1,
+            revoked_by = ?,
+            revoke_reason = ?
+        WHERE id = ? AND revoked = 0
+        """, (issuer_id, reason, action_id))
+
+# ==================================================
 # BOT SETUP
-# ==========================================
+# ==================================================
 
 intents = discord.Intents.default()
 intents.members = True
 
-bot = commands.Bot(
+class RRPBot(commands.Bot):
+
+    async def setup_hook(self):
+        setup_database()
+
+        for row in get_pending_actions():
+            self.add_view(RevokeView(row["id"]))
+
+        synced = await self.tree.sync()
+        print(f"Synced {len(synced)} commands.")
+
+bot = RRPBot(
     command_prefix="!",
     intents=intents
 )
 
+# ==================================================
+# PERMISSION SYSTEM
+# ==================================================
 
-# ==========================================
-# GENERAL FUNCTIONS
-# ==========================================
+def is_admin(interaction):
+    return interaction.user.guild_permissions.administrator
 
-def timestamp():
-    return datetime.now(timezone.utc).strftime("%d %B %Y | %H:%M UTC")
+def has_role(interaction, role_ids):
+    return any(
+        role.id in role_ids
+        for role in interaction.user.roles
+    )
 
+def can_use(interaction, department, action):
 
-def get_role(guild, role_id):
-    role = guild.get_role(role_id)
-    if role is None:
-        raise ValueError(f"Role ID {role_id} was not found.")
-    return role
-
-
-def get_member_rank(member):
-    ranks = [
-        role for role in member.roles
-        if role.id in SUPPORT_RANKS
-    ]
-
-    if len(ranks) != 1:
-        return None
-
-    return ranks[0]
-
-
-async def update_rank(member, new_rank):
-    guild = member.guild
-
-    old_roles = [
-        get_role(guild, role_id)
-        for role_id in SUPPORT_RANKS
-        if any(role.id == role_id for role in member.roles)
-    ]
-
-    if old_roles:
-        await member.remove_roles(
-            *old_roles,
-            reason="RRP Support Department rank update"
-        )
-
-    if new_rank:
-        await member.add_roles(
-            new_rank,
-            reason="RRP Support Department rank update"
-        )
-
-
-async def remove_junior_roles(member):
-    guild = member.guild
-
-    junior = guild.get_role(1574017763351986196)
-    extra = guild.get_role(JUNIOR_EXTRA_ROLE)
-
-    roles_to_remove = [
-        role for role in [junior, extra]
-        if role and role in member.roles
-    ]
-
-    if roles_to_remove:
-        await member.remove_roles(
-            *roles_to_remove,
-            reason="RRP Support Department demotion/removal"
-        )
-
-
-async def remove_warnings(member):
-    guild = member.guild
-
-    roles = [
-        role for role in [
-            guild.get_role(WARNING_1),
-            guild.get_role(WARNING_2)
-        ]
-        if role and role in member.roles
-    ]
-
-    if roles:
-        await member.remove_roles(
-            *roles,
-            reason="RRP warning reset"
-        )
-
-
-async def send_dm(member, embed):
-    try:
-        await member.send(embed=embed)
+    if is_admin(interaction):
         return True
-    except discord.Forbidden:
-        return False
 
+    if department == "support":
 
-async def send_announcement(guild, channel_id, embed):
-    channel = guild.get_channel(channel_id)
+        if action == "warning":
+            return has_role(interaction, {
+                SUPPORT_SUPERVISOR,
+                SUPPORT_HEAD,
+                INFRACTION_PERMISSION
+            })
 
-    if channel:
-        await channel.send(embed=embed)
+        return has_role(interaction, {
+            SUPPORT_SUPERVISOR
+        })
 
+    if department == "training":
 
-async def send_log(guild, embed):
-    channel = guild.get_channel(LOG_CHANNEL)
+        if action == "warning":
+            return has_role(interaction, {
+                TRAINING_SUPERVISOR,
+                HEAD_INSTRUCTOR,
+                INFRACTION_PERMISSION
+            })
 
-    if channel:
-        await channel.send(embed=embed)
+        return has_role(interaction, {
+            TRAINING_SUPERVISOR
+        })
 
+    return False
 
-def create_embed(title, member, issuer, reason, color):
+def can_revoke(interaction, row):
+
+    if is_admin(interaction):
+        return True
+
+    if row["department"] == "support":
+
+        if row["action"] == "warning":
+            return has_role(interaction, {
+                SUPPORT_SUPERVISOR,
+                SUPPORT_HEAD,
+                INFRACTION_PERMISSION
+            })
+
+        return has_role(interaction, {
+            SUPPORT_SUPERVISOR
+        })
+
+    if row["department"] == "training":
+
+        if row["action"] == "warning":
+            return has_role(interaction, {
+                TRAINING_SUPERVISOR,
+                HEAD_INSTRUCTOR,
+                INFRACTION_PERMISSION
+            })
+
+        return has_role(interaction, {
+            TRAINING_SUPERVISOR
+        })
+
+    return False
+
+# ==================================================
+# ROLE MANAGEMENT
+# ==================================================
+
+def calculate_roles(member, department, action):
+
+    current = {role.id for role in member.roles}
+    updated = set(current)
+
+    if department == "support":
+        ranks = SUPPORT_RANKS
+        extra = SUPPORT_EXTRA_ROLE
+        warning1 = SUPPORT_WARNING_1
+        warning2 = SUPPORT_WARNING_2
+
+    else:
+        ranks = TRAINING_RANKS
+        extra = TRAINING_TEAM_ROLE
+        warning1 = TRAINING_WARNING_1
+        warning2 = TRAINING_WARNING_2
+
+    rank_index = next(
+        (i for i, role_id in enumerate(ranks)
+         if role_id in current),
+        None
+    )
+
+    if action == "promotion":
+
+        if rank_index is None:
+            updated.add(ranks[-1])
+
+            if department == "training":
+                updated.add(extra)
+
+            if department == "support":
+                updated.add(extra)
+
+        elif rank_index > 0:
+            updated.discard(ranks[rank_index])
+            updated.add(ranks[rank_index - 1])
+
+    elif action == "demotion":
+
+        if rank_index is not None:
+
+            updated.discard(ranks[rank_index])
+
+            if rank_index < len(ranks) - 1:
+                updated.add(ranks[rank_index + 1])
+
+                if rank_index + 1 == len(ranks) - 1:
+                    updated.add(extra)
+
+            else:
+                updated.discard(extra)
+
+        updated.discard(warning1)
+        updated.discard(warning2)
+
+    elif action == "removal":
+
+        managed = (
+            SUPPORT_MANAGED
+            if department == "support"
+            else TRAINING_MANAGED
+        )
+
+        updated.difference_update(managed)
+
+    elif action == "warning":
+
+        if warning1 not in current:
+            updated.add(warning1)
+
+        elif warning2 not in current:
+            updated.add(warning2)
+
+        else:
+            # THIRD WARNING: DEMOTION
+            updated.discard(warning1)
+            updated.discard(warning2)
+
+            if rank_index is not None:
+
+                updated.discard(ranks[rank_index])
+
+                if rank_index < len(ranks) - 1:
+                    updated.add(ranks[rank_index + 1])
+
+                    if rank_index + 1 == len(ranks) - 1:
+                        updated.add(extra)
+
+                else:
+                    updated.discard(extra)
+
+    return [
+        role for role in member.guild.roles
+        if role.id in updated
+        and role.id != member.guild.id
+    ]
+
+# ==================================================
+# EMBEDS AND MESSAGES
+# ==================================================
+
+def create_embed(title, member, issuer, reason, department, action_id):
+
     embed = discord.Embed(
         title=title,
-        color=color,
+        color=discord.Color.blurple(),
         timestamp=datetime.now(timezone.utc)
     )
 
     embed.add_field(
         name="Member",
-        value=f"{member.mention}\n`{member.id}`",
+        value=f"{member.mention} (`{member.id}`)",
         inline=False
+    )
+
+    embed.add_field(
+        name="Issuer",
+        value=issuer.mention,
+        inline=True
+    )
+
+    embed.add_field(
+        name="Department",
+        value=department.title(),
+        inline=True
     )
 
     embed.add_field(
@@ -184,486 +421,429 @@ def create_embed(title, member, issuer, reason, color):
         inline=False
     )
 
-    embed.add_field(
-        name="Issuer",
-        value=issuer.mention,
-        inline=False
+    embed.set_footer(
+        text=f"Action ID: {action_id}"
     )
-
-    embed.add_field(
-        name="Date",
-        value=timestamp(),
-        inline=False
-    )
-
-    embed.set_footer(text="RRP Support Management")
 
     return embed
 
+async def send_channel(channel_id, embed, view=None):
 
-# ==========================================
-# COMMAND PERMISSION CHECK
-# ==========================================
+    channel = bot.get_channel(channel_id)
 
-async def is_authorized(interaction: discord.Interaction):
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except discord.HTTPException:
+            return
 
-    if not interaction.guild:
-        return False
+    try:
+        await channel.send(embed=embed, view=view)
+    except discord.HTTPException as error:
+        print(f"Channel message failed: {error}")
 
-    if interaction.user.guild_permissions.administrator:
-        return True
+async def send_dm(member, embed):
 
-    return any(
-        role.id == SUPPORT_SUPERVISOR
-        for role in interaction.user.roles
+    try:
+        await member.send(embed=embed)
+    except discord.Forbidden:
+        print(f"DM closed for member {member.id}")
+
+# ==================================================
+# REVOCATION SYSTEM
+# ==================================================
+
+class RevokeModal(discord.ui.Modal):
+
+    def __init__(self, action_id):
+        super().__init__(title="Revoke Management Action")
+        self.action_id = action_id
+
+        self.reason = discord.ui.TextInput(
+            label="Reason for revocation",
+            placeholder="Enter the reason...",
+            min_length=3,
+            max_length=500,
+            style=discord.TextStyle.paragraph
+        )
+
+        self.add_item(self.reason)
+
+    async def on_submit(self, interaction):
+
+        row = get_action(self.action_id)
+
+        if row is None or row["revoked"]:
+            await interaction.response.send_message(
+                "This action has already been revoked.",
+                ephemeral=True
+            )
+            return
+
+        if not can_revoke(interaction, row):
+            await interaction.response.send_message(
+                "You do not have permission.",
+                ephemeral=True
+            )
+            return
+
+        member = interaction.guild.get_member(row["member_id"])
+
+        if member is None:
+            try:
+                member = await interaction.guild.fetch_member(
+                    row["member_id"]
+                )
+            except discord.NotFound:
+                await interaction.response.send_message(
+                    "Member not found. Their roles cannot be restored.",
+                    ephemeral=True
+                )
+                return
+
+        managed = (
+            SUPPORT_MANAGED
+            if row["department"] == "support"
+            else TRAINING_MANAGED
+        )
+
+        previous_roles = set(json.loads(row["before_roles"]))
+
+        restored_roles = [
+            role for role in member.roles
+            if role.id not in managed
+        ]
+
+        for role_id in previous_roles:
+            role = interaction.guild.get_role(role_id)
+
+            if role is not None:
+                restored_roles.append(role)
+
+        try:
+            await member.edit(
+                roles=restored_roles,
+                reason=f"Action {self.action_id} revoked."
+            )
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "I cannot restore the roles. Check my Manage Roles permission.",
+                ephemeral=True
+            )
+            return
+
+        mark_revoked(
+            self.action_id,
+            interaction.user.id,
+            str(self.reason)
+        )
+
+        await interaction.response.send_message(
+            f"Action #{self.action_id} successfully revoked.",
+            ephemeral=True
+        )
+
+        embed = discord.Embed(
+            title="Management Action Revoked",
+            color=discord.Color.green(),
+            timestamp=datetime.now(timezone.utc)
+        )
+
+        embed.add_field(
+            name="Member",
+            value=member.mention,
+            inline=True
+        )
+
+        embed.add_field(
+            name="Revoked By",
+            value=interaction.user.mention,
+            inline=True
+        )
+
+        embed.add_field(
+            name="Original Action",
+            value=row["action"].title(),
+            inline=True
+        )
+
+        embed.add_field(
+            name="Reason",
+            value=str(self.reason),
+            inline=False
+        )
+
+        if row["department"] == "support":
+            announcement = SUPPORT_ACTION_CHANNEL
+            log = SUPPORT_LOG_CHANNEL
+        else:
+            announcement = TRAINING_ACTION_CHANNEL
+            log = TRAINING_ACTION_LOG_CHANNEL
+
+        await send_channel(announcement, embed)
+        await send_channel(log, embed)
+        await send_dm(member, embed)
+
+class RevokeButton(discord.ui.Button):
+
+    def __init__(self, action_id):
+        super().__init__(
+            label="Revoke Action",
+            style=discord.ButtonStyle.danger,
+            custom_id=f"rrp_revoke:{action_id}"
+        )
+        self.action_id = action_id
+
+    async def callback(self, interaction):
+
+        row = get_action(self.action_id)
+
+        if row is None or row["revoked"]:
+            await interaction.response.send_message(
+                "This action is already revoked.",
+                ephemeral=True
+            )
+            return
+
+        if not can_revoke(interaction, row):
+            await interaction.response.send_message(
+                "You do not have permission to revoke this action.",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.send_modal(
+            RevokeModal(self.action_id)
+        )
+
+class RevokeView(discord.ui.View):
+
+    def __init__(self, action_id):
+        super().__init__(timeout=None)
+        self.add_item(RevokeButton(action_id))
+
+# ==================================================
+# MAIN ACTION HANDLER
+# ==================================================
+
+async def process_action(
+    interaction,
+    member,
+    reason,
+    department,
+    action
+):
+
+    if not can_use(interaction, department, action):
+        await interaction.response.send_message(
+            "You do not have permission to use this command.",
+            ephemeral=True
+        )
+        return
+
+    if member.bot:
+        await interaction.response.send_message(
+            "You cannot use this command on a bot.",
+            ephemeral=True
+        )
+        return
+
+    managed = (
+        SUPPORT_MANAGED
+        if department == "support"
+        else TRAINING_MANAGED
     )
 
+    before_roles = [
+        role.id for role in member.roles
+        if role.id in managed
+    ]
 
-# ==========================================
-# 1. SUPPORT PROMOTION
-# ==========================================
+    try:
+        new_roles = calculate_roles(
+            member,
+            department,
+            action
+        )
+
+        await member.edit(
+            roles=new_roles,
+            reason=f"{department} {action} by {interaction.user}: {reason}"
+        )
+
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "I cannot update roles. Check my Manage Roles permission and role hierarchy.",
+            ephemeral=True
+        )
+        return
+
+    after_roles = [
+        role.id for role in member.roles
+        if role.id in managed
+    ]
+
+    action_id = save_action(
+        interaction.guild.id,
+        member.id,
+        department,
+        action,
+        reason,
+        interaction.user.id,
+        before_roles,
+        after_roles
+    )
+
+    embed = create_embed(
+        f"{department.title()} {action.title()}",
+        member,
+        interaction.user,
+        reason,
+        department,
+        action_id
+    )
+
+    view = RevokeView(action_id)
+
+    if department == "support":
+
+        announcement = (
+            SUPPORT_PROMOTION_CHANNEL
+            if action == "promotion"
+            else SUPPORT_ACTION_CHANNEL
+        )
+
+        log = SUPPORT_LOG_CHANNEL
+
+    else:
+
+        if action == "promotion":
+            announcement = TRAINING_PROMOTION_CHANNEL
+            log = TRAINING_PROMOTION_LOG_CHANNEL
+
+        elif action == "demotion":
+            announcement = TRAINING_DEMOTION_CHANNEL
+            log = TRAINING_DEMOTION_LOG_CHANNEL
+
+        else:
+            announcement = TRAINING_ACTION_CHANNEL
+            log = TRAINING_ACTION_LOG_CHANNEL
+
+    await send_channel(announcement, embed, view)
+    await send_channel(log, embed)
+
+    await send_dm(member, embed)
+
+    await interaction.response.send_message(
+        f"{department.title()} {action} completed for {member.mention}. "
+        f"Action ID: `{action_id}`.",
+        ephemeral=True
+    )
+
+# ==================================================
+# SUPPORT COMMANDS
+# ==================================================
 
 @bot.tree.command(
     name="support-promotion",
-    description="Promote a Support Department member."
+    description="Promote a Support member."
 )
-@app_commands.guild_only()
-@app_commands.check(is_authorized)
-@app_commands.describe(
-    member="Member to promote",
-    reason="Reason for promotion"
-)
-async def support_promotion(
-    interaction: discord.Interaction,
-    member: discord.Member,
-    reason: str
-):
-
-    await interaction.response.defer(ephemeral=True)
-
-    current = get_member_rank(member)
-
-    if not current:
-        return await interaction.followup.send(
-            "Member must have exactly one Support Department rank.",
-            ephemeral=True
-        )
-
-    index = SUPPORT_RANKS.index(current.id)
-
-    if index == 0:
-        return await interaction.followup.send(
-            "This member already has the highest Support Department rank.",
-            ephemeral=True
-        )
-
-    new_rank = get_role(
-        interaction.guild,
-        SUPPORT_RANKS[index - 1]
+@app_commands.describe(member="Member", reason="Reason")
+async def support_promotion(interaction, member: discord.Member, reason: str):
+    await process_action(
+        interaction, member, reason, "support", "promotion"
     )
-
-    await update_rank(member, new_rank)
-
-    embed = create_embed(
-        "⬆️ Support Promotion",
-        member,
-        interaction.user,
-        reason,
-        discord.Color.green()
-    )
-
-    embed.add_field(
-        name="Previous Rank",
-        value=current.mention,
-        inline=True
-    )
-
-    embed.add_field(
-        name="New Rank",
-        value=new_rank.mention,
-        inline=True
-    )
-
-    await send_announcement(
-        interaction.guild,
-        PROMOTION_CHANNEL,
-        embed
-    )
-
-    await send_log(interaction.guild, embed)
-
-    await interaction.followup.send(
-        f"Successfully promoted {member.mention} to {new_rank.mention}.",
-        ephemeral=True
-    )
-
-
-# ==========================================
-# 2. SUPPORT WARNING
-# ==========================================
 
 @bot.tree.command(
     name="support-warning",
-    description="Issue a warning to a Support Department member."
+    description="Issue a Support warning."
 )
-@app_commands.guild_only()
-@app_commands.check(is_authorized)
-@app_commands.describe(
-    member="Member receiving the warning",
-    reason="Reason for warning"
-)
-async def support_warning(
-    interaction: discord.Interaction,
-    member: discord.Member,
-    reason: str
-):
-
-    await interaction.response.defer(ephemeral=True)
-
-    guild = interaction.guild
-
-    warning1 = get_role(guild, WARNING_1)
-    warning2 = get_role(guild, WARNING_2)
-
-    current = get_member_rank(member)
-
-    if not current:
-        return await interaction.followup.send(
-            "Member must have exactly one Support Department rank.",
-            ephemeral=True
-        )
-
-    has_warning1 = warning1 in member.roles
-    has_warning2 = warning2 in member.roles
-
-    # FIRST WARNING
-
-    if not has_warning1 and not has_warning2:
-
-        await member.add_roles(
-            warning1,
-            reason=reason
-        )
-
-        warning_number = "Warning 1"
-
-        result = "First warning issued."
-
-    # SECOND WARNING
-
-    elif has_warning1 and not has_warning2:
-
-        await member.add_roles(
-            warning2,
-            reason=reason
-        )
-
-        warning_number = "Warning 2"
-
-        result = "Second warning issued."
-
-    # THIRD WARNING
-
-    else:
-
-        index = SUPPORT_RANKS.index(current.id)
-
-        # Remove warning roles
-        await remove_warnings(member)
-
-        if index == len(SUPPORT_RANKS) - 1:
-
-            # Junior Support: remove both roles
-            await remove_junior_roles(member)
-
-            new_rank_text = "Removed from Support Department"
-
-        else:
-
-            # Demote one rank
-            new_rank = get_role(
-                guild,
-                SUPPORT_RANKS[index + 1]
-            )
-
-            await update_rank(member, new_rank)
-
-            new_rank_text = new_rank.mention
-
-        warning_number = "Warning 3"
-
-        result = f"Third warning issued. Automatic demotion: {new_rank_text}"
-
-    # WARNING EMBED
-
-    embed = create_embed(
-        f"⚠️ Support {warning_number}",
-        member,
-        interaction.user,
-        reason,
-        discord.Color.orange()
+@app_commands.describe(member="Member", reason="Reason")
+async def support_warning(interaction, member: discord.Member, reason: str):
+    await process_action(
+        interaction, member, reason, "support", "warning"
     )
-
-    embed.add_field(
-        name="Result",
-        value=result,
-        inline=False
-    )
-
-    # Announcement
-    await send_announcement(
-        guild,
-        ANNOUNCEMENT_CHANNEL,
-        embed
-    )
-
-    # Staff log
-    await send_log(guild, embed)
-
-    # DM
-    dm_success = await send_dm(member, embed)
-
-    await interaction.followup.send(
-        f"Successfully issued {warning_number} to {member.mention}.\n"
-        f"DM sent: {'Yes' if dm_success else 'No (DMs unavailable)'}",
-        ephemeral=True
-    )
-
-
-# ==========================================
-# 3. SUPPORT DEMOTION
-# ==========================================
 
 @bot.tree.command(
     name="support-demote",
-    description="Demote a Support Department member."
+    description="Demote a Support member."
 )
-@app_commands.guild_only()
-@app_commands.check(is_authorized)
-@app_commands.describe(
-    member="Member to demote",
-    reason="Reason for demotion"
-)
-async def support_demote(
-    interaction: discord.Interaction,
-    member: discord.Member,
-    reason: str
-):
-
-    await interaction.response.defer(ephemeral=True)
-
-    guild = interaction.guild
-
-    current = get_member_rank(member)
-
-    if not current:
-        return await interaction.followup.send(
-            "Member must have exactly one Support Department rank.",
-            ephemeral=True
-        )
-
-    index = SUPPORT_RANKS.index(current.id)
-
-    if index == len(SUPPORT_RANKS) - 1:
-
-        # Junior Support demotion
-        await remove_junior_roles(member)
-
-        new_rank_text = "Removed from Support Department"
-
-    else:
-
-        new_rank = get_role(
-            guild,
-            SUPPORT_RANKS[index + 1]
-        )
-
-        await update_rank(member, new_rank)
-
-        new_rank_text = new_rank.mention
-
-    embed = create_embed(
-        "⬇️ Support Demotion",
-        member,
-        interaction.user,
-        reason,
-        discord.Color.orange()
+@app_commands.describe(member="Member", reason="Reason")
+async def support_demote(interaction, member: discord.Member, reason: str):
+    await process_action(
+        interaction, member, reason, "support", "demotion"
     )
-
-    embed.add_field(
-        name="Previous Rank",
-        value=current.mention,
-        inline=True
-    )
-
-    embed.add_field(
-        name="New Rank",
-        value=new_rank_text,
-        inline=True
-    )
-
-    await send_announcement(
-        guild,
-        ANNOUNCEMENT_CHANNEL,
-        embed
-    )
-
-    await send_log(guild, embed)
-
-    dm_success = await send_dm(member, embed)
-
-    await interaction.followup.send(
-        f"Successfully demoted {member.mention}.\n"
-        f"DM sent: {'Yes' if dm_success else 'No (DMs unavailable)'}",
-        ephemeral=True
-    )
-
-
-# ==========================================
-# 4. SUPPORT REMOVAL
-# ==========================================
 
 @bot.tree.command(
     name="support-removal",
-    description="Remove a member from the Support Department."
+    description="Remove a Support member."
 )
-@app_commands.guild_only()
-@app_commands.check(is_authorized)
-@app_commands.describe(
-    member="Member to remove",
-    reason="Reason for removal"
+@app_commands.describe(member="Member", reason="Reason")
+async def support_removal(interaction, member: discord.Member, reason: str):
+    await process_action(
+        interaction, member, reason, "support", "removal"
+    )
+
+# ==================================================
+# TRAINING COMMANDS
+# ==================================================
+
+@bot.tree.command(
+    name="trainer-promotion",
+    description="Promote a Training member."
 )
-async def support_removal(
-    interaction: discord.Interaction,
-    member: discord.Member,
-    reason: str
-):
-
-    await interaction.response.defer(ephemeral=True)
-
-    guild = interaction.guild
-
-    current_roles = [
-        get_role(guild, role_id)
-        for role_id in SUPPORT_RANKS
-        if any(role.id == role_id for role in member.roles)
-    ]
-
-    if not current_roles:
-        return await interaction.followup.send(
-            "This member does not have a Support Department rank.",
-            ephemeral=True
-        )
-
-    # Remove all support ranks
-    await member.remove_roles(
-        *current_roles,
-        reason=reason
+@app_commands.describe(member="Member", reason="Reason")
+async def trainer_promotion(interaction, member: discord.Member, reason: str):
+    await process_action(
+        interaction, member, reason, "training", "promotion"
     )
 
-    # Remove additional role if Junior Support
-    if any(
-        role.id == 1574017763351986196
-        for role in current_roles
-    ):
-        extra = guild.get_role(JUNIOR_EXTRA_ROLE)
-
-        if extra and extra in member.roles:
-            await member.remove_roles(
-                extra,
-                reason=reason
-            )
-
-    # Remove warning roles too
-    await remove_warnings(member)
-
-    embed = create_embed(
-        "❌ Support Department Removal",
-        member,
-        interaction.user,
-        reason,
-        discord.Color.red()
+@bot.tree.command(
+    name="trainer-warning",
+    description="Issue a Training warning."
+)
+@app_commands.describe(member="Member", reason="Reason")
+async def trainer_warning(interaction, member: discord.Member, reason: str):
+    await process_action(
+        interaction, member, reason, "training", "warning"
     )
 
-    embed.add_field(
-        name="Removed Ranks",
-        value=", ".join(role.name for role in current_roles),
-        inline=False
+@bot.tree.command(
+    name="trainer-demotion",
+    description="Demote a Training member."
+)
+@app_commands.describe(member="Member", reason="Reason")
+async def trainer_demotion(interaction, member: discord.Member, reason: str):
+    await process_action(
+        interaction, member, reason, "training", "demotion"
     )
 
-    await send_announcement(
-        guild,
-        ANNOUNCEMENT_CHANNEL,
-        embed
+@bot.tree.command(
+    name="trainer-removal",
+    description="Remove a Training member."
+)
+@app_commands.describe(member="Member", reason="Reason")
+async def trainer_removal(interaction, member: discord.Member, reason: str):
+    await process_action(
+        interaction, member, reason, "training", "removal"
     )
 
-    await send_log(guild, embed)
-
-    dm_success = await send_dm(member, embed)
-
-    await interaction.followup.send(
-        f"Successfully removed {member.mention} from the Support Department.\n"
-        f"DM sent: {'Yes' if dm_success else 'No (DMs unavailable)'}",
-        ephemeral=True
-    )
-
-
-# ==========================================
-# ERROR HANDLING
-# ==========================================
-
-@bot.tree.error
-async def on_app_command_error(
-    interaction: discord.Interaction,
-    error: app_commands.AppCommandError
-):
-
-    if isinstance(error, app_commands.CheckFailure):
-        message = "You do not have permission to use this command."
-
-    elif isinstance(error, app_commands.CommandInvokeError):
-        print(f"Command error: {error.original}")
-        message = (
-            "An error occurred while processing this command. "
-            "Check bot permissions and role hierarchy."
-        )
-
-    else:
-        print(f"Error: {error}")
-        message = "An unexpected error occurred."
-
-    if interaction.response.is_done():
-        await interaction.followup.send(
-            message,
-            ephemeral=True
-        )
-    else:
-        await interaction.response.send_message(
-            message,
-            ephemeral=True
-        )
-
-
-# ==========================================
-# BOT STARTUP
-# ==========================================
+# ==================================================
+# EVENTS
+# ==================================================
 
 @bot.event
 async def on_ready():
+    print(f"Logged in as {bot.user}")
+    print("RRP Management Bot is online.")
 
-    try:
-        synced = await bot.tree.sync()
-
-        print("--------------------------------")
-        print(f"Bot Online: {bot.user}")
-        print(f"Commands Synced: {len(synced)}")
-        print("--------------------------------")
-
-    except Exception as error:
-        print(f"Command sync error: {error}")
-
+# ==================================================
+# START BOT
+# ==================================================
 
 if not TOKEN:
-    raise RuntimeError("DISCORD_TOKEN environment variable is missing.")
+    raise RuntimeError(
+        "DISCORD_TOKEN environment variable is missing."
+    )
 
 bot.run(TOKEN)
